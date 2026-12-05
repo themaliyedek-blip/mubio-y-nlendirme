@@ -4,3 +4,10 @@
 3. Variables sekmesine `.env.example` içindeki değerleri gir (BOT_TOKEN zorunlu, ADMIN_ID ticket için).
 4. Start komutu Procfile'dan (`worker: python bot.py`) otomatik alınır. Bot web servisi değil worker'dır, port gerekmez.
 Ticket yanıtı: admin, bota düşen ticket mesajına reply yapar → kullanıcıya iletilir.
+
+## Süper Mod Paneli (verisi data.json)
+- `ADMIN_ID` (ve isteğe bağlı `SUPER_IDS=id1,id2`) ana menüde **🛡 Süper Mod Paneli** butonunu görür.
+- 🔘 Butonlar & Linkler: 8 butonun adı, metni ve linkleri (ekle/düzenle/sil) — Botlarımız dahil.
+- 📢 Duyuru Yönetimi: duyuru ekle/sil; Duyurular sayfasında son 5 duyuru, paylaşan kişi ve tarihle görünür.
+- ❓ SSS Yönetimi: soru ekle/sil. Her şey tek mesaj üzerinde düzenlenir.
+- Kalıcılık: Railway'de bir **Volume** oluştur, mount path `/data`, değişken `DATA_DIR=/data`. Volume yoksa veriler redeploy'da varsayılana döner.
