@@ -61,6 +61,7 @@ def defaults():
             "faq": S("❓ Sıkça Sorulan Sorular", "Bir soru seç:"),
         },
         "announcements": [],
+        "tickets": {}, "tick_seq": 0,
         "faq": [
             {"q": "MUBIO nedir?", "a": "Bot, web ve topluluk hizmetlerini tek çatı altında sunan bir platformdur."},
             {"q": "Nasıl destek alırım?", "a": "Destek Merkezi'ne girebilir veya Ticket Oluştur ile talebini iletebilirsin."},
@@ -71,7 +72,7 @@ def load():
     d = defaults()
     try:
         raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        for k in ("announcements", "faq", "channel"):
+        for k in ("announcements", "faq", "channel", "tickets", "tick_seq"):
             if k in raw: d[k] = raw[k]
         for k, v in raw.get("sections", {}).items():
             if k in d["sections"]: d["sections"][k].update(v)
@@ -140,6 +141,79 @@ def get_page(key: str):
         rows.append([Btn(label("ticket"), callback_data="p:ticket")])
     rows.append([Btn("❌ İptal", callback_data="cancel")] if k == "ticket" else back_row())
     return page(s["label"], body), Markup(rows)
+
+# ---------- TICKET (grup butonu -> özel sohbet, kapanana kadar karşılıklı) ----------
+def open_ticket_of(uid):
+    for t in DATA["tickets"].values():
+        if t["uid"] == uid and t["open"]:
+            return t
+
+def new_ticket(user):
+    DATA["tick_seq"] += 1
+    t = {"id": DATA["tick_seq"], "uid": user.id, "name": user.full_name or str(user.id),
+         "uname": user.username or "", "open": True, "started": False,
+         "date": datetime.now(TZ).strftime("%d.%m.%Y %H:%M")}
+    DATA["tickets"][str(t["id"])] = t
+    closed = [k for k, v in DATA["tickets"].items() if not v["open"]]
+    for k in closed[:-200]:
+        DATA["tickets"].pop(k, None)
+    save()
+    return t
+
+def close_btn(tid): return Btn("🔒 Ticketı Kapat", callback_data=f"tk:c:{tid}")
+
+def ticket_screen(t):
+    return (page("🎫 Destek Talebi",
+                 f"Ticket <b>#{t['id']}</b> açıldı.\n\nSorununu şimdi yaz; mesajların destek ekibine iletilir, "
+                 "yanıtlar burada görünür. Fotoğraf, dosya veya ses de gönderebilirsin.\n\n"
+                 "Konu çözülünce <b>Ticketı Kapat</b>'a bas."),
+            Markup([[close_btn(t["id"])], back_row()]))
+
+async def ack(msg, text="✅ İletildi."):
+    try:
+        await msg.set_reaction("👍")
+    except Exception:
+        try: await msg.reply_text(text)
+        except Exception: pass
+
+async def relay_to_admins(ctx, t, msg, user):
+    first = not t["started"]
+    head = (f"🎫 Ticket #{t['id']}{' • YENİ' if first else ''}\n"
+            f"👤 {user.full_name} (@{user.username or '-'})\nUID:{user.id}")
+    mk = Markup([[close_btn(t["id"])]])
+    for aid in SUPER_IDS:
+        try:
+            if msg.text:
+                await ctx.bot.send_message(aid, f"{head}\n\n{msg.text}\n\n↩️ Yanıtlamak için bu mesaja reply yap.", reply_markup=mk)
+            else:
+                await ctx.bot.copy_message(aid, msg.chat_id, msg.message_id,
+                                           caption=(head + "\n\n" + (msg.caption or ""))[:1024], reply_markup=mk)
+        except Exception:
+            log.exception("Ticket yöneticiye iletilemedi")
+    if first:
+        t["started"] = True; save()
+        await msg.reply_text(page("✅ Ticket Alındı", f"Talebin <b>#{t['id']}</b> numarasıyla iletildi. "
+                                  "Yanıtlar burada görünecek, yazmaya devam edebilirsin."),
+                             parse_mode=ParseMode.HTML, reply_markup=Markup([[close_btn(t["id"])]]))
+    else:
+        await ack(msg)
+
+async def ticket_panel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Süper mod, grupta Ticket konusunda /ticketpanel yazınca sabit buton mesajı atılır."""
+    msg = update.message
+    if update.effective_user.id not in SUPER_IDS:
+        return
+    thread = msg.message_thread_id if msg.is_topic_message else None
+    url = f"https://t.me/{ctx.bot.username}?start=ticket"
+    sent = await ctx.bot.send_message(
+        msg.chat_id,
+        page("🎫 Destek Merkezi", "Bir sorunun veya talebin mi var?\nAşağıdaki butona bas; bot seninle <b>özel sohbette</b> "
+             "ilgilenir ve konuşma ticket kapanana kadar orada devam eder."),
+        parse_mode=ParseMode.HTML, message_thread_id=thread, reply_markup=Markup([[Btn("🎫 Ticket Aç", url=url)]]))
+    try: await ctx.bot.pin_chat_message(msg.chat_id, sent.message_id, disable_notification=True)
+    except Exception: pass
+    try: await msg.delete()
+    except Exception: pass
 
 async def post_to_topic(ctx, text: str, author: str, date: str):
     """Duyuruyu grubun Duyurular konusuna bot olarak paylaşır. (ok, not) döner."""
@@ -311,7 +385,12 @@ async def edit(q, text, markup):
             raise
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    ctx.user_data.pop("ticket", None); ctx.user_data.pop("await", None)
+    ctx.user_data.pop("await", None)
+    if ctx.args and ctx.args[0] == "ticket":
+        u = update.effective_user
+        t = open_ticket_of(u.id) or new_ticket(u)
+        text, mk = ticket_screen(t)
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=mk); return
     await update.message.reply_text(welcome(update.effective_user.first_name or "Dostum"),
                                     parse_mode=ParseMode.HTML, reply_markup=main_menu(update.effective_user.id))
 
@@ -331,59 +410,85 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 args = [int(x) if x.isdigit() else x for x in p[2:]]
                 ctx.user_data["await"] = ("fq" if p[1] == "fa" else p[1], *args)
             await edit(q, *sm_page(key)); return
+        if key.startswith("tk:c:"):
+            t = DATA["tickets"].get(key[5:])
+            if not t or (uid != t["uid"] and uid not in SUPER_IDS):
+                await q.answer("Yetkin yok.", show_alert=True); return
+            if not t["open"]:
+                await q.answer("Bu ticket zaten kapalı.", show_alert=True); return
+            t["open"] = False; save()
+            if uid == t["uid"]:
+                await edit(q, page("🔒 Ticket Kapandı", f"Ticket <b>#{t['id']}</b> kapatıldı. Yeni talep için tekrar ticket açabilirsin."),
+                           Markup([back_row()]))
+                if t["started"]:
+                    for aid in SUPER_IDS:
+                        try: await ctx.bot.send_message(aid, f"🔒 Ticket #{t['id']} kullanıcı tarafından kapatıldı.")
+                        except Exception: pass
+            else:
+                try: await q.edit_message_reply_markup(reply_markup=None)
+                except Exception: pass
+                await ctx.bot.send_message(q.message.chat_id, f"🔒 Ticket #{t['id']} kapatıldı.")
+                try:
+                    await ctx.bot.send_message(t["uid"], page("🔒 Ticket Kapandı", f"Ticket <b>#{t['id']}</b> destek ekibi tarafından kapatıldı. "
+                                               "Yeni bir talebin olursa tekrar ticket açabilirsin."),
+                                               parse_mode=ParseMode.HTML, reply_markup=Markup([back_row()]))
+                except Exception: pass
+            return
         ctx.user_data.pop("await", None)
         if key in ("menu", "cancel"):
-            ctx.user_data.pop("ticket", None)
             await edit(q, welcome(q.from_user.first_name or "Dostum"), main_menu(uid)); return
         if key == "p:ticket":
-            ctx.user_data["ticket"] = True
-        else:
-            ctx.user_data.pop("ticket", None)
+            await edit(q, *ticket_screen(open_ticket_of(uid) or new_ticket(q.from_user))); return
         await edit(q, *get_page(key))
     except (KeyError, IndexError, ValueError):
         await edit(q, welcome(q.from_user.first_name or "Dostum"), main_menu(uid))
 
-async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def on_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, user = update.message, update.effective_user
     state = ctx.user_data.get("await")
-    if state and user.id in SUPER_IDS:
+    if state and user.id in SUPER_IDS and msg.text:
         try:
             await sm_input(update, ctx, state, msg.text)
         except (KeyError, IndexError):
             ctx.user_data.pop("await", None)
         return
-    if user.id == ADMIN_ID and msg.reply_to_message:
-        m = re.search(r"UID:(\d+)", msg.reply_to_message.text or "")
+    if user.id in SUPER_IDS and msg.reply_to_message:
+        src = msg.reply_to_message.text or msg.reply_to_message.caption or ""
+        m = re.search(r"UID:(\d+)", src)
         if m:
+            tm = re.search(r"Ticket #(\d+)", src)
+            t = DATA["tickets"].get(tm.group(1)) if tm else None
+            if t and not t["open"]:
+                await msg.reply_text("⚠️ Bu ticket kapalı."); return
             try:
-                await ctx.bot.send_message(int(m.group(1)), page("🎫 Destek Yanıtı", esc(msg.text)), parse_mode=ParseMode.HTML)
-                await msg.reply_text("✅ Yanıt iletildi.")
+                if msg.text:
+                    await ctx.bot.send_message(int(m.group(1)), page("🎫 Destek Yanıtı", esc(msg.text)), parse_mode=ParseMode.HTML,
+                                               reply_markup=Markup([[close_btn(t["id"])]]) if t else None)
+                else:
+                    await ctx.bot.copy_message(int(m.group(1)), msg.chat_id, msg.message_id)
+                await ack(msg, "✅ Yanıt iletildi.")
             except Exception as e:
                 await msg.reply_text(f"⚠️ Gönderilemedi: {e}")
             return
-    if ctx.user_data.get("ticket"):
-        ctx.user_data.pop("ticket", None)
-        tid = datetime.now(TZ).strftime("%d%H%M%S")
-        if ADMIN_ID:
-            uname = f"@{user.username}" if user.username else "-"
-            await ctx.bot.send_message(ADMIN_ID,
-                f"🎫 Yeni Ticket #{tid}\n👤 {user.full_name} ({uname})\nUID:{user.id}\n\n{msg.text}\n\n"
-                "↩️ Yanıtlamak için bu mesaja reply yap.")
-        await msg.reply_text(page("✅ Ticket Alındı",
-            f"Talebin <b>#{tid}</b> numarasıyla iletildi. En kısa sürede dönüş yapılacak."),
-            parse_mode=ParseMode.HTML, reply_markup=Markup([back_row()]))
-        return
-    await msg.reply_text(welcome(user.first_name or "Dostum"), parse_mode=ParseMode.HTML, reply_markup=main_menu(user.id))
+    t = open_ticket_of(user.id)
+    if t:
+        if not SUPER_IDS:
+            await msg.reply_text("⚠️ Destek ekibine şu an ulaşılamıyor."); return
+        await relay_to_admins(ctx, t, msg, user); return
+    if msg.text:
+        await msg.reply_text(welcome(user.first_name or "Dostum"), parse_mode=ParseMode.HTML, reply_markup=main_menu(user.id))
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Hata:", exc_info=ctx.error)
 
 def main():
     app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler(["start", "super"], start))
+    app.add_handler(CommandHandler(["start", "super"], start, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("ticketpanel", ticket_panel, filters=filters.ChatType.GROUPS))
     app.add_handler(CommandHandler("duyurubagla", bind_topic, filters=filters.ChatType.GROUPS))
     app.add_handler(CallbackQueryHandler(on_button))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
+    media = filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.VIDEO | filters.AUDIO
+    app.add_handler(MessageHandler((filters.TEXT | media) & ~filters.COMMAND & filters.ChatType.PRIVATE, on_msg))
     app.add_error_handler(on_error)
     log.info("MUBIO bot başlatıldı.")
     app.run_polling(drop_pending_updates=True)
