@@ -28,6 +28,9 @@ BOTS = os.getenv("BOTS", "MUBIO Ana Bot|https://t.me/mubio_bot")  # "Ad|url;Ad|u
 # Railway'de Volume bağla (/data) ve DATA_DIR=/data yap; yoksa redeploy'da değişiklikler sıfırlanır.
 DATA_FILE = Path(os.getenv("DATA_DIR", ".")) / "data.json"
 TZ = timezone(timedelta(hours=3))
+# Duyuruların da paylaşılacağı grup/konu (isteğe bağlı; asıl yöntem: konu içinde /duyurubagla)
+ENV_CHAT_ID = os.getenv("ANNOUNCE_CHAT_ID", "").strip()
+ENV_TOPIC_ID = os.getenv("ANNOUNCE_TOPIC_ID", "").strip()
 
 BRAND = "✦ <b>MUBIO</b>"
 LINE = "━━━━━━━━━━━━━━"
@@ -68,7 +71,7 @@ def load():
     d = defaults()
     try:
         raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        for k in ("announcements", "faq"):
+        for k in ("announcements", "faq", "channel"):
             if k in raw: d[k] = raw[k]
         for k, v in raw.get("sections", {}).items():
             if k in d["sections"]: d["sections"][k].update(v)
@@ -77,6 +80,16 @@ def load():
     return d
 
 DATA = load()
+
+def target():
+    """(chat_id, thread_id) — önce /duyurubagla ile kaydedilen, yoksa env."""
+    c = DATA.get("channel") or {}
+    if c.get("chat_id"):
+        return c["chat_id"], c.get("thread_id")
+    try:
+        return int(ENV_CHAT_ID), (int(ENV_TOPIC_ID) if ENV_TOPIC_ID else None)
+    except ValueError:
+        return None, None
 
 def save():
     try:
@@ -127,6 +140,31 @@ def get_page(key: str):
         rows.append([Btn(label("ticket"), callback_data="p:ticket")])
     rows.append([Btn("❌ İptal", callback_data="cancel")] if k == "ticket" else back_row())
     return page(s["label"], body), Markup(rows)
+
+async def post_to_topic(ctx, text: str, author: str, date: str):
+    """Duyuruyu grubun Duyurular konusuna bot olarak paylaşır. (ok, not) döner."""
+    chat_id, thread = target()
+    if not chat_id:
+        return False, "⚠️ Duyuru grubu bağlı değil. Grupta <b>Duyurular</b> konusuna gidip /duyurubagla yaz."
+    try:
+        await ctx.bot.send_message(chat_id, page("📢 Duyuru", f"{esc(text)}\n\n✍️ <b>{esc(author)}</b> • {date}"),
+                                   parse_mode=ParseMode.HTML, message_thread_id=thread,
+                                   disable_web_page_preview=True)
+        return True, "✅ Duyuru gruptaki Duyurular konusunda da paylaşıldı."
+    except Exception as e:
+        log.exception("Konuya duyuru gönderilemedi")
+        return False, f"⚠️ Gruba gönderilemedi: {esc(str(e))}\nBotun yönetici olduğunu ve konu yönetme yetkisi olduğunu kontrol et."
+
+async def bind_topic(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Süper mod, Duyurular konusunda /duyurubagla yazınca hedef kaydedilir."""
+    msg = update.message
+    if update.effective_user.id not in SUPER_IDS:
+        return
+    thread = msg.message_thread_id if msg.is_topic_message else None
+    DATA["channel"] = {"chat_id": msg.chat_id, "thread_id": thread}
+    save()
+    await msg.reply_text("✅ Bu konu duyuru hedefi olarak kaydedildi. Bot duyuruları artık buraya da paylaşacak.",
+                         message_thread_id=thread)
 
 # ---------- SÜPER MOD PANELİ ----------
 SM = [Btn("🛡 Panel", callback_data="sm")]
@@ -189,7 +227,10 @@ def sm_page(key: str):
         n = len(DATA["announcements"] if c == "a" else DATA["faq"])
         add = ("➕ Yeni Duyuru", "sm:an") if c == "a" else ("➕ Soru Ekle", "sm:fa")
         title = "📢 Duyurular" if c == "a" else "❓ SSS"
-        return R(f"Kayıt sayısı: <b>{n}</b>", [[Btn(add[0], callback_data=add[1]), Btn("🗑 Sil", callback_data=f"sm:del:{c}")], SM], title)
+        extra = ""
+        if c == "a":
+            extra = "\nGrup konusu: " + ("✅ bağlı" if target()[0] else "⚠️ bağlı değil (/duyurubagla)")
+        return R(f"Kayıt sayısı: <b>{n}</b>{extra}", [[Btn(add[0], callback_data=add[1]), Btn("🗑 Sil", callback_data=f"sm:del:{c}")], SM], title)
     if c in ("del", "delc", "dely"):
         kind = p[2]
         items = DATA["announcements"] if kind == "a" else DATA["faq"]
@@ -248,9 +289,13 @@ async def sm_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE, state, text: 
         S[state[1]]["links"][state[2]]["name"] = text[:40]; save(); await done(f"sm:l:{state[1]}")
     elif kind == "an":
         u = update.effective_user
-        DATA["announcements"].append({"text": text[:600], "author": u.full_name or str(u.id),
-                                      "author_id": u.id, "date": datetime.now(TZ).strftime("%d.%m.%Y %H:%M")})
-        save(); await done("sm:a")
+        a = {"text": text[:600], "author": u.full_name or str(u.id),
+             "author_id": u.id, "date": datetime.now(TZ).strftime("%d.%m.%Y %H:%M")}
+        DATA["announcements"].append(a); save()
+        ok, note = await post_to_topic(ctx, a["text"], a["author"], a["date"])
+        ctx.user_data.pop("await", None)
+        t, m = sm_page("sm:a")
+        await show(t + "\n\n" + note, m)
     elif kind == "fq":
         ctx.user_data["await"] = ("fq2", text[:100])
         await show(page("❓ SSS", f"<b>{esc(text[:100])}</b>\n\nŞimdi <b>cevabı</b> yaz."), CANCEL)
@@ -336,6 +381,7 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler(["start", "super"], start))
+    app.add_handler(CommandHandler("duyurubagla", bind_topic, filters=filters.ChatType.GROUPS))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_error_handler(on_error)

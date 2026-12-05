@@ -11,3 +11,9 @@ Ticket yanıtı: admin, bota düşen ticket mesajına reply yapar → kullanıc�
 - 📢 Duyuru Yönetimi: duyuru ekle/sil; Duyurular sayfasında son 5 duyuru, paylaşan kişi ve tarihle görünür.
 - ❓ SSS Yönetimi: soru ekle/sil. Her şey tek mesaj üzerinde düzenlenir.
 - Kalıcılık: Railway'de bir **Volume** oluştur, mount path `/data`, değişken `DATA_DIR=/data`. Volume yoksa veriler redeploy'da varsayılana döner.
+
+## Duyuruları grubun "Duyurular" konusunda paylaşma
+- Botu grubuna **yönetici** yap (mesaj gönderme + **Konuları yönetme** yetkisi; konu/grup kapalıyken yazabilmesi için gerekli).
+- Grupta **Duyurular** konusuna gir ve süper mod olarak `/duyurubagla` yaz. Hedef data.json'a kaydedilir.
+- Panelden eklenen her duyuru hem botta görünür hem o konuya bot tarafından paylaşılır; sonuç panelde gösterilir.
+- Alternatif: `ANNOUNCE_CHAT_ID` (-100…) ve `ANNOUNCE_TOPIC_ID` değişkenleri.
